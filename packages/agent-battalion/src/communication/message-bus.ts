@@ -104,7 +104,7 @@ export class MessageBus extends EventEmitter {
     };
 
     if (this.config.enableLogging) {
-      console.log(`[MessageBus] ${message.from} -> ${to}: ${message.type}`);
+      process.stderr.write(`[MessageBus] ${message.from} -> ${to}: ${message.type}\n`);
     }
 
     // Store in history
