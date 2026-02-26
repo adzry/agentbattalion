@@ -1,4 +1,5 @@
 {
+  "type": "module",
   "name": "@meta/agent-battalion-mcp",
   "version": "1.0.0",
   "description": "MCP server for Agent Battalion integration",
@@ -22,3 +23,4 @@
     "typescript": "^5.3.3"
   }
 }
+

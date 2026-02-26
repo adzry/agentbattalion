@@ -1,0 +1,403 @@
+#!/usr/bin/env node
+
+/**
+ * Agent Battalion MCP Server v2.0 - WIRED TO REAL ORCHESTRATOR
+ *
+ * generate_app calls TeamOrchestrator.run() for real.
+ * get_project_status returns live progress from in-memory tracker.
+ *
+ * Transport: Stdio (Claude Desktop native)
+ */
+
+import { Server } from '@modelcontextprotocol/sdk/server/index.js';
+import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
+import {
+  CallToolRequestSchema,
+  ListToolsRequestSchema,
+  Tool,
+} from '@modelcontextprotocol/sdk/types.js';
+import { z } from 'zod';
+import {
+  createTeamOrchestrator,
+  TeamOrchestrator,
+  OrchestrationResult,
+  OrchestrationProgress,
+} from '../../agent-battalion/src/agents/team-orchestrator.js';
+
+// Schemas
+const GenerateAppSchema = z.object({
+  prompt: z.string().describe('Description of the app to generate'),
+  projectName: z.string().optional().describe('Name for the project'),
+  framework: z
+    .enum(['nextjs', 'react', 'vue', 'svelte'])
+    .optional()
+    .default('nextjs'),
+});
+
+const ListTemplatesSchema = z.object({
+  category: z.string().optional().describe('Filter templates by category'),
+});
+
+const GetProjectStatusSchema = z.object({
+  projectId: z.string().describe('The project ID to check status for'),
+});
+
+// Tool definitions
+const tools: Tool[] = [
+  {
+    name: 'generate_app',
+    description:
+      'Generate a full-stack web application from a natural language description. ' +
+      'Runs 8 specialised AI agents (PM -> Architect -> Designer -> Backend -> Frontend -> Security -> QA) ' +
+      'and returns the complete set of generated files. This is a long-running operation (30-120 s). ' +
+      'Returns immediately with a projectId; use get_project_status to poll progress.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        prompt: { type: 'string', description: 'Description of the app to generate' },
+        projectName: { type: 'string', description: 'Name for the project (optional)' },
+        framework: {
+          type: 'string',
+          enum: ['nextjs', 'react', 'vue', 'svelte'],
+          default: 'nextjs',
+          description: 'Framework to use (defaults to nextjs)',
+        },
+      },
+      required: ['prompt'],
+    },
+  },
+  {
+    name: 'list_templates',
+    description: 'List available app templates and starters',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        category: {
+          type: 'string',
+          description: 'Filter templates by category (e.g., ecommerce, dashboard, landing)',
+        },
+      },
+    },
+  },
+  {
+    name: 'get_project_status',
+    description: 'Get the generation status of a project. Poll this after calling generate_app.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        projectId: { type: 'string', description: 'The project ID returned by generate_app' },
+      },
+      required: ['projectId'],
+    },
+  },
+];
+
+// Template data
+const templates = [
+  { id: 'landing', name: 'Landing Page', category: 'marketing', description: 'Beautiful landing page with hero, features, and CTA' },
+  { id: 'dashboard', name: 'Admin Dashboard', category: 'dashboard', description: 'Full-featured admin dashboard with charts and tables' },
+  { id: 'ecommerce', name: 'E-commerce Store', category: 'ecommerce', description: 'Complete online store with cart and checkout' },
+  { id: 'blog', name: 'Blog Platform', category: 'content', description: 'Modern blog with MDX support' },
+  { id: 'saas', name: 'SaaS Starter', category: 'saas', description: 'SaaS boilerplate with auth and billing' },
+  { id: 'portfolio', name: 'Portfolio', category: 'marketing', description: 'Developer portfolio with projects showcase' },
+];
+
+// In-memory run tracker
+interface RunRecord {
+  projectId: string;
+  prompt: string;
+  framework: string;
+  status: 'queued' | 'running' | 'completed' | 'failed';
+  progress: number;
+  currentAgent: string;
+  currentMessage: string;
+  progressLog: OrchestrationProgress[];
+  result: OrchestrationResult | null;
+  error: string | null;
+  startedAt: number;
+  finishedAt: number | null;
+}
+
+const activeRuns = new Map<string, RunRecord>();
+
+// Orchestration runner (fire-and-forget)
+function startOrchestration(record: RunRecord): void {
+  const orchestrator: TeamOrchestrator = createTeamOrchestrator({
+    projectName: record.prompt.slice(0, 60),
+    projectId: record.projectId,
+  });
+
+  orchestrator.on('progress', (p: OrchestrationProgress) => {
+    record.progress = p.progress;
+    record.currentAgent = p.agent;
+    record.currentMessage = p.message;
+    record.progressLog.push(p);
+    record.status = 'running';
+    console.error(`[${record.projectId}] ${p.agentAvatar} ${p.agent}: ${p.message} (${p.progress}%)`);
+  });
+
+  orchestrator
+    .run(record.prompt)
+    .then((result) => {
+      record.result = result;
+      record.status = result.success ? 'completed' : 'failed';
+      record.error = result.success
+        ? null
+        : result.events
+            .filter((e) => e.type === 'agent_error')
+            .map((e) => String(e.data?.message ?? ''))
+            .join('; ') || 'Unknown failure';
+      record.finishedAt = Date.now();
+      console.error(`[${record.projectId}] Finished -- success=${result.success}, files=${result.files.length}`);
+    })
+    .catch((err: unknown) => {
+      record.status = 'failed';
+      record.error = err instanceof Error ? err.message : String(err);
+      record.finishedAt = Date.now();
+      console.error(`[${record.projectId}] Fatal error: ${record.error}`);
+    });
+}
+
+// Format result summary
+function formatResult(record: RunRecord): string {
+  const r = record.result;
+  if (!r) {
+    return JSON.stringify({ projectId: record.projectId, status: record.status, error: record.error });
+  }
+
+  const fileList = r.files.map((f) => ({
+    path: f.path,
+    size: f.content.length,
+    createdBy: f.createdBy,
+  }));
+
+  const summary: Record<string, unknown> = {
+    projectId: r.projectId,
+    success: r.success,
+    status: 'completed',
+    duration: `${(r.duration / 1000).toFixed(1)}s`,
+    iterations: r.iterations,
+    totalFiles: r.files.length,
+    fileManifest: fileList,
+  };
+
+  if (r.securityReport) {
+    summary.security = {
+      score: r.securityReport.score,
+      grade: r.securityReport.grade,
+      issues: r.securityReport.summary,
+    };
+  }
+
+  if (r.qaReport) {
+    summary.qa = {
+      score: r.qaReport.score,
+      passed: r.qaReport.passed,
+    };
+  }
+
+  return JSON.stringify(summary, null, 2);
+}
+
+// Format file contents
+function formatFiles(record: RunRecord): string {
+  const r = record.result;
+  if (!r || r.files.length === 0) return '[]';
+
+  const files = r.files.map((f) => ({
+    path: f.path,
+    content: f.content,
+  }));
+
+  return JSON.stringify(files, null, 2);
+}
+
+// MCP Server
+const server = new Server(
+  { name: 'agent-battalion-mcp', version: '2.0.0' },
+  { capabilities: { tools: {} } },
+);
+
+server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools }));
+
+server.setRequestHandler(CallToolRequestSchema, async (request) => {
+  const { name, arguments: args } = request.params;
+
+  try {
+    switch (name) {
+      case 'generate_app': {
+        const parsed = GenerateAppSchema.parse(args);
+        const projectId = `proj_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+
+        const record: RunRecord = {
+          projectId,
+          prompt: parsed.prompt,
+          framework: parsed.framework ?? 'nextjs',
+          status: 'queued',
+          progress: 0,
+          currentAgent: 'system',
+          currentMessage: 'Queued',
+          progressLog: [],
+          result: null,
+          error: null,
+          startedAt: Date.now(),
+          finishedAt: null,
+        };
+
+        activeRuns.set(projectId, record);
+        startOrchestration(record);
+
+        return {
+          content: [
+            {
+              type: 'text',
+              text: JSON.stringify(
+                {
+                  success: true,
+                  projectId,
+                  status: 'queued',
+                  message: `Agent Battalion started for: "${parsed.prompt}"`,
+                  hint: `Poll get_project_status with projectId "${projectId}" to track progress. The 8-agent pipeline typically takes 30-120 seconds.`,
+                },
+                null,
+                2,
+              ),
+            },
+          ],
+        };
+      }
+
+      case 'list_templates': {
+        const parsed = ListTemplatesSchema.parse(args);
+        const filtered = parsed.category
+          ? templates.filter((t) => t.category === parsed.category)
+          : templates;
+
+        return {
+          content: [
+            {
+              type: 'text',
+              text: JSON.stringify({ templates: filtered, total: filtered.length }, null, 2),
+            },
+          ],
+        };
+      }
+
+      case 'get_project_status': {
+        const parsed = GetProjectStatusSchema.parse(args);
+        const record = activeRuns.get(parsed.projectId);
+
+        if (!record) {
+          return {
+            content: [
+              {
+                type: 'text',
+                text: JSON.stringify({
+                  error: `No run found for projectId "${parsed.projectId}". It may have expired or never existed.`,
+                }),
+              },
+            ],
+            isError: true,
+          };
+        }
+
+        if (record.status === 'queued' || record.status === 'running') {
+          return {
+            content: [
+              {
+                type: 'text',
+                text: JSON.stringify(
+                  {
+                    projectId: record.projectId,
+                    status: record.status,
+                    progress: record.progress,
+                    currentAgent: record.currentAgent,
+                    currentMessage: record.currentMessage,
+                    elapsed: `${((Date.now() - record.startedAt) / 1000).toFixed(1)}s`,
+                    hint: 'Still running. Poll again in a few seconds.',
+                  },
+                  null,
+                  2,
+                ),
+              },
+            ],
+          };
+        }
+
+        if (record.status === 'failed') {
+          return {
+            content: [
+              {
+                type: 'text',
+                text: JSON.stringify(
+                  {
+                    projectId: record.projectId,
+                    status: 'failed',
+                    error: record.error,
+                    progress: record.progress,
+                    elapsed: record.finishedAt
+                      ? `${((record.finishedAt - record.startedAt) / 1000).toFixed(1)}s`
+                      : 'unknown',
+                  },
+                  null,
+                  2,
+                ),
+              },
+            ],
+            isError: true,
+          };
+        }
+
+        // Completed
+        return {
+          content: [
+            {
+              type: 'text',
+              text: formatResult(record),
+            },
+            {
+              type: 'text',
+              text: `\n--- GENERATED FILES ---\n${formatFiles(record)}`,
+            },
+          ],
+        };
+      }
+
+      default:
+        throw new Error(`Unknown tool: ${name}`);
+    }
+  } catch (error) {
+    const message = error instanceof Error ? error.message : 'Unknown error';
+    const isGateFailure =
+      message.includes('Security gate failed') || message.includes('QA gate failed');
+
+    return {
+      content: [
+        {
+          type: 'text',
+          text: JSON.stringify({
+            error: message,
+            type: isGateFailure ? 'gate_failure' : 'error',
+            recoverable: isGateFailure,
+            suggestion: isGateFailure
+              ? 'The generated code did not pass quality/security checks. Try a simpler prompt or adjust thresholds.'
+              : undefined,
+          }),
+        },
+      ],
+      isError: true,
+    };
+  }
+});
+
+// Start
+async function main(): Promise<void> {
+  const transport = new StdioServerTransport();
+  await server.connect(transport);
+  console.error('Agent Battalion MCP server v2.0 running on stdio (REAL orchestrator wired)');
+}
+
+main().catch((error) => {
+  console.error('Fatal error:', error);
+  process.exit(1);
+});

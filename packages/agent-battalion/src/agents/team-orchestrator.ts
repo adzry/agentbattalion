@@ -93,7 +93,9 @@ export class TeamOrchestrator extends EventEmitter {
     // Initialize infrastructure
     this.memory = createMemoryManager();
     this.tools = createToolRegistry();
-    this.messageBus = createMessageBus({ enableLogging: true });
+    // enableLogging must stay false in MCP mode — stdout is the JSON-RPC channel.
+    // Progress is logged via console.error in the orchestrator's own progress handler.
+    this.messageBus = createMessageBus({ enableLogging: false });
 
     // Initialize agents
     this.initializeAgents();
